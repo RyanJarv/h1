@@ -29,19 +29,25 @@ To create a new HackerOne client, you need to provide your username. The token i
 package main
 
 import (
+    "context"
     "github.com/ryanjarv/h1"
     "log"
+    "time"
 )
 
 func main() {
     h1Client := h1.NewHackerone(&h1.NewHackeroneInput{
         Username: "your-username",
         Token:    "your-token", // optional
+        Timeout:  45 * time.Second, // optional default HTTP timeout
     })
 
     program := h1Client.Program("program-id")
 
-    details, err := program.GetDetail()
+    ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+    defer cancel()
+
+    details, err := program.GetDetailContext(ctx)
     if err != nil {
         log.Fatalf("Error getting program details: %v", err)
     }
@@ -65,6 +71,9 @@ Creates a new HackerOne client.
 func NewHackerone(input *NewHackeroneInput) *Hackerone
 ```
 
+`NewHackeroneInput.HTTPClient` can be used to provide a custom `*http.Client`.
+`NewHackeroneInput.Timeout` sets the timeout on the default client created by the library when `HTTPClient` is not provided.
+
 #### Program
 
 Returns a new Program object to interact with a specific program.
@@ -81,6 +90,8 @@ Retrieves details about a specific program.
 func (h1 *Program) GetDetail() (*h1Types.ProgramDetail, error)
 ```
 
+`GetDetailContext(ctx)` is also available for callers that need request cancellation or deadlines.
+
 #### GetWeaknesses
 
 Retrieves weaknesses of a specific program.
@@ -89,9 +100,10 @@ Retrieves weaknesses of a specific program.
 func (h1 *Program) GetWeaknesses() (*h1Types.Weaknesses, error)
 ```
 
+`GetWeaknessesContext(ctx)` is also available for callers that need request cancellation or deadlines.
+
 ## Configuration
 
 ### Authentication Token
 
 The authentication token can be stored in `~/.config/h1_token`. If the token is not provided when initializing the client, it will be read from this file.
-

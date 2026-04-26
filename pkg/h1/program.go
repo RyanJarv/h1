@@ -2,6 +2,7 @@ package h1
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 const MaxRetries = 3
 
 func (h1 *Hackerone) Programs(yield func(Program) bool) {
-	h1.ProgramsWithErrs(func(p *Program, err error) bool {
+	h1.ProgramsWithErrsContext(context.Background(), func(p *Program, err error) bool {
 		if err != nil {
 			log.Printf("error getting programs: %s", err)
 			return true
@@ -33,12 +34,16 @@ func (h1 *Hackerone) Programs(yield func(Program) bool) {
 }
 
 func (h1 *Hackerone) ProgramsWithErrs(yield func(*Program, error) bool) {
+	h1.ProgramsWithErrsContext(context.Background(), yield)
+}
+
+func (h1 *Hackerone) ProgramsWithErrsContext(ctx context.Context, yield func(*Program, error) bool) {
 	uri := fmt.Sprintf("https://api.hackerone.com/v1/hackers/programs")
 
 	for uri != "" {
 		var err error
 		var resp []byte
-		resp, uri, err = h1.send("GET", uri, nil)
+		resp, uri, err = h1.sendContext(ctx, "GET", uri, nil)
 		if err != nil {
 			if !yield(nil, fmt.Errorf("programs: getting programs: %w", err)) {
 				return
@@ -90,9 +95,13 @@ type Program struct {
 func (h1 *Program) GetId() string { return h1.Handle }
 
 func (h1 *Program) GetDetail() (*types.ProgramDetail, error) {
+	return h1.GetDetailContext(context.Background())
+}
+
+func (h1 *Program) GetDetailContext(ctx context.Context) (*types.ProgramDetail, error) {
 	uri := fmt.Sprintf("https://api.hackerone.com/v1/hackers/programs/%s", h1.Handle)
 
-	resp, uri, err := h1.send("GET", uri, nil)
+	resp, uri, err := h1.sendContext(ctx, "GET", uri, nil)
 	if err != nil {
 		return nil, fmt.Errorf("GetDetail: getting program: %w", err)
 	} else if uri != "" {
@@ -109,12 +118,16 @@ func (h1 *Program) GetDetail() (*types.ProgramDetail, error) {
 }
 
 func (h1 *Program) GetWeaknesses() (*types.Weaknesses, error) {
+	return h1.GetWeaknessesContext(context.Background())
+}
+
+func (h1 *Program) GetWeaknessesContext(ctx context.Context) (*types.Weaknesses, error) {
 	uri := fmt.Sprintf("https://api.hackerone.com/v1/hackers/programs/%s/weaknesses", h1.Handle)
 
 	var resp []byte
 	var err error
 
-	resp, uri, err = h1.send("GET", uri, nil)
+	resp, uri, err = h1.sendContext(ctx, "GET", uri, nil)
 	if err != nil {
 		return nil, fmt.Errorf("GetWeaknesses: getting weaknesses: %w", err)
 	} else if uri != "" {
@@ -131,6 +144,10 @@ func (h1 *Program) GetWeaknesses() (*types.Weaknesses, error) {
 }
 
 func (h1 *Hackerone) send(method string, uri string, body io.Reader) ([]byte, string, error) {
+	return h1.sendContext(context.Background(), method, uri, body)
+}
+
+func (h1 *Hackerone) sendContext(ctx context.Context, method string, uri string, body io.Reader) ([]byte, string, error) {
 	var all []byte
 	var err error
 	if body != nil {
@@ -140,7 +157,7 @@ func (h1 *Hackerone) send(method string, uri string, body io.Reader) ([]byte, st
 	}
 
 	for retries := 0; retries < MaxRetries; retries++ {
-		respBody, next, err := h1.sendOnce(method, uri, bytes.NewReader(all))
+		respBody, next, err := h1.sendOnce(ctx, method, uri, bytes.NewReader(all))
 		// Check for specific error types
 		var opErr *net.OpError
 		var sysErr syscall.Errno
@@ -149,7 +166,13 @@ func (h1 *Hackerone) send(method string, uri string, body io.Reader) ([]byte, st
 				// Handle the connection reset specifically with exponential backoff
 				backoff := time.Duration(retries+1) * 100 * time.Millisecond
 				log.Printf("connection reset (attempt %d/%d): %s, retrying in %v", retries+1, MaxRetries, err, backoff)
-				time.Sleep(backoff)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, "", ctx.Err()
+				case <-timer.C:
+				}
 				continue
 			}
 		}
@@ -159,8 +182,8 @@ func (h1 *Hackerone) send(method string, uri string, body io.Reader) ([]byte, st
 	return nil, "", fmt.Errorf("failed to send request after %d retries", MaxRetries)
 }
 
-func (h1 *Hackerone) sendOnce(method string, uri string, body io.Reader) ([]byte, string, error) {
-	req, err := http.NewRequest(method, uri, body)
+func (h1 *Hackerone) sendOnce(ctx context.Context, method string, uri string, body io.Reader) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, method, uri, body)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create send: %w", err)
 	}

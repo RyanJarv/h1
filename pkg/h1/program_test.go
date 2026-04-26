@@ -2,12 +2,15 @@ package h1
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -140,6 +143,105 @@ func TestProgram_GetDetail(t *testing.T) {
 	}
 }
 
+func TestProgram_GetDetailContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	mockClient := &MockClient{
+		DoResponse: []*http.Response{{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{"id":"13","type":"program"}`))),
+		}},
+	}
+	h1 := &Program{
+		Hackerone: &Hackerone{
+			token:    "token",
+			username: "username",
+			client:   mockClient,
+		},
+		Handle: "security",
+	}
+
+	_, err := h1.GetDetailContext(ctx)
+	if err != nil {
+		t.Fatalf("GetDetailContext() error = %v", err)
+	}
+	if mockClient.CallCount != 1 {
+		t.Fatalf("Do() called %d times, want 1", mockClient.CallCount)
+	}
+
+	reqCtx := mockClient.Calls[0].Context()
+	if reqCtx.Err() != context.Canceled {
+		t.Fatalf("request context error = %v, want %v", reqCtx.Err(), context.Canceled)
+	}
+}
+
+func TestHackerone_ProgramsWithErrsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	mockClient := &MockClient{
+		DoResponse: []*http.Response{{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{"data":[{"id":"13"}]}`))),
+		}},
+	}
+	h1 := &Hackerone{
+		token:    "token",
+		username: "username",
+		client:   mockClient,
+	}
+
+	h1.ProgramsWithErrsContext(ctx, func(p *Program, err error) bool {
+		if err != nil {
+			t.Fatalf("ProgramsWithErrsContext() error = %v", err)
+		}
+		return true
+	})
+	if mockClient.CallCount != 1 {
+		t.Fatalf("Do() called %d times, want 1", mockClient.CallCount)
+	}
+
+	reqCtx := mockClient.Calls[0].Context()
+	if reqCtx.Err() != context.Canceled {
+		t.Fatalf("request context error = %v, want %v", reqCtx.Err(), context.Canceled)
+	}
+}
+
+func TestNewHackerone_HTTPClientAndTimeout(t *testing.T) {
+	customClient := &http.Client{Timeout: 123 * time.Millisecond}
+	withClient := NewHackerone(&NewHackeroneInput{
+		Username:   "username",
+		Token:      "token",
+		HTTPClient: customClient,
+		Timeout:    time.Second,
+	})
+	if withClient.client != customClient {
+		t.Fatalf("client = %#v, want custom HTTP client", withClient.client)
+	}
+
+	withTimeout := NewHackerone(&NewHackeroneInput{
+		Username: "username",
+		Token:    "token",
+		Timeout:  456 * time.Millisecond,
+	})
+	httpClient, ok := withTimeout.client.(*http.Client)
+	if !ok {
+		t.Fatalf("client type = %T, want *http.Client", withTimeout.client)
+	}
+	if httpClient.Timeout != 456*time.Millisecond {
+		t.Fatalf("timeout = %v, want %v", httpClient.Timeout, 456*time.Millisecond)
+	}
+
+	withoutTimeout := NewHackerone(&NewHackeroneInput{
+		Username: "username",
+		Token:    "token",
+	})
+	if withoutTimeout.client != http.DefaultClient {
+		t.Fatalf("client = %#v, want http.DefaultClient", withoutTimeout.client)
+	}
+}
+
 func TestProgram_Programs(t *testing.T) {
 	type fields struct {
 		Hackerone *Hackerone
@@ -261,6 +363,40 @@ func TestProgram_Programs(t *testing.T) {
 				t.Errorf("programs() called %d times, want %d", called, tt.wantTimesDoCalled)
 			}
 		})
+	}
+}
+
+func TestHackerone_sendContext_CancelDuringRetryBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mockClient := &MockClient{
+		DoErrors: []error{
+			&net.OpError{Op: "read", Net: "tcp", Err: syscall.Errno(syscall.ECONNRESET)},
+		},
+	}
+
+	h1 := &Hackerone{
+		token:    "test-token",
+		username: "test-user",
+		client:   mockClient,
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h1.sendContext(ctx, "GET", "https://example.com", nil)
+		done <- err
+	}()
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+			t.Fatalf("sendContext() error = %v, want context canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sendContext() did not return after context cancellation")
 	}
 }
 
